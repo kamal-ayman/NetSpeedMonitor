@@ -1,0 +1,551 @@
+import Cocoa
+import Network
+import Foundation
+
+// MARK: - Speed Monitor Protocol
+protocol SpeedMonitorDelegate: AnyObject {
+    func speedMonitor(_ monitor: SpeedMonitor, didUpdateDownloadSpeed download: Double, uploadSpeed upload: Double)
+    func speedMonitor(_ monitor: SpeedMonitor, didEncounterError error: Error)
+}
+
+@main
+class AppDelegate: NSObject, NSApplicationDelegate, SpeedMonitorDelegate {
+    var statusItem: NSStatusItem!
+    var speedMonitor: SpeedMonitor!
+    var timer: Timer?
+    private var preferences = UserDefaults.standard
+    
+    // Preference keys
+    private let updateIntervalKey = "updateInterval"
+    private let showUploadKey = "showUpload"
+    private let compactModeKey = "compactMode"
+    
+    static func main() {
+        // Disable automatic app launch and ensure AppKit takes control
+        print("🌟 Starting NetSpeedMonitor main...")
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory) // Ensure it runs as a menu bar app
+        app.run()
+    }
+    
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        print("🚀 NetSpeedMonitor AppDelegate launched!")
+        setupPreferences()
+        setupStatusItem()
+        setupSpeedMonitor()
+        startMonitoring()
+        
+        // Always show welcome message for debugging
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.showWelcomeMessage()
+        }
+    }
+    
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        speedMonitor.stopMonitoring()
+    }
+    
+    private func setupPreferences() {
+        // Set default preferences if not already set
+        if preferences.object(forKey: updateIntervalKey) == nil {
+            preferences.set(2.0, forKey: updateIntervalKey)
+        }
+        if preferences.object(forKey: showUploadKey) == nil {
+            preferences.set(true, forKey: showUploadKey)
+        }
+        if preferences.object(forKey: compactModeKey) == nil {
+            preferences.set(false, forKey: compactModeKey)
+        }
+    }
+    
+    private func setupStatusItem() {
+        print("🔧 Setting up status item...")
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        
+        // Make the status item more visible
+        statusItem.button?.title = "🌐 NetSpeed"
+        statusItem.button?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+        
+        print("✅ Status item created with title: \(statusItem.button?.title ?? "nil")")
+        
+        let menu = NSMenu()
+        
+        // Current Speed Menu Item (will be updated)
+        let speedMenuItem = NSMenuItem(title: "Current Speed: Calculating...", action: nil, keyEquivalent: "")
+        speedMenuItem.tag = 100
+        menu.addItem(speedMenuItem)
+        
+        // Peak Speed Menu Item
+        let peakSpeedMenuItem = NSMenuItem(title: "Peak Speed: N/A", action: nil, keyEquivalent: "")
+        peakSpeedMenuItem.tag = 101
+        menu.addItem(peakSpeedMenuItem)
+        
+        // Session Stats Menu Item
+        let sessionStatsMenuItem = NSMenuItem(title: "Session Stats: N/A", action: nil, keyEquivalent: "")
+        sessionStatsMenuItem.tag = 102
+        menu.addItem(sessionStatsMenuItem)
+        
+        menu.addItem(NSMenuItem.separator())
+        
+        // Show Window menu item (for debugging)
+        let showWindowMenuItem = NSMenuItem(title: "Show Window", action: #selector(showWindow), keyEquivalent: "")
+        showWindowMenuItem.target = self
+        menu.addItem(showWindowMenuItem)
+        
+        menu.addItem(NSMenuItem.separator())
+        
+        // Preferences submenu
+        let preferencesSubmenu = NSMenu()
+        
+        // Update interval submenu
+        let updateIntervalMenuItem = NSMenuItem(title: "Update Interval", action: nil, keyEquivalent: "")
+        let updateIntervalSubmenu = NSMenu()
+        
+        for interval in [1.0, 2.0, 5.0] {
+            let item = NSMenuItem(title: "\(Int(interval))s", action: #selector(changeUpdateInterval(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(interval)
+            item.state = (preferences.double(forKey: updateIntervalKey) == interval) ? .on : .off
+            updateIntervalSubmenu.addItem(item)
+        }
+        updateIntervalMenuItem.submenu = updateIntervalSubmenu
+        preferencesSubmenu.addItem(updateIntervalMenuItem)
+        
+        // Show upload toggle
+        let showUploadMenuItem = NSMenuItem(title: "Show Upload Speed", action: #selector(toggleShowUpload), keyEquivalent: "")
+        showUploadMenuItem.target = self
+        showUploadMenuItem.state = preferences.bool(forKey: showUploadKey) ? .on : .off
+        preferencesSubmenu.addItem(showUploadMenuItem)
+        
+        // Compact mode toggle
+        let compactModeMenuItem = NSMenuItem(title: "Compact Mode", action: #selector(toggleCompactMode), keyEquivalent: "")
+        compactModeMenuItem.target = self
+        compactModeMenuItem.state = preferences.bool(forKey: compactModeKey) ? .on : .off
+        preferencesSubmenu.addItem(compactModeMenuItem)
+        
+        let preferencesMenuItem = NSMenuItem(title: "Preferences", action: nil, keyEquivalent: "")
+        preferencesMenuItem.submenu = preferencesSubmenu
+        menu.addItem(preferencesMenuItem)
+        
+        menu.addItem(NSMenuItem.separator())
+        
+        // Reset Stats
+        let resetStatsMenuItem = NSMenuItem(title: "Reset Statistics", action: #selector(resetStats), keyEquivalent: "")
+        resetStatsMenuItem.target = self
+        menu.addItem(resetStatsMenuItem)
+        
+        menu.addItem(NSMenuItem.separator())
+        
+        // About
+        let aboutMenuItem = NSMenuItem(title: "About NetSpeedMonitor", action: #selector(showAbout), keyEquivalent: "")
+        aboutMenuItem.target = self
+        menu.addItem(aboutMenuItem)
+        
+        // Quit
+        let quitMenuItem = NSMenuItem(title: "Quit", action: #selector(quitAction), keyEquivalent: "q")
+        quitMenuItem.target = self
+        menu.addItem(quitMenuItem)
+        
+        statusItem.menu = menu
+    }
+    
+    private func setupSpeedMonitor() {
+        speedMonitor = SpeedMonitor()
+        speedMonitor.delegate = self
+    }
+    
+    private func startMonitoring() {
+        speedMonitor.startMonitoring()
+        
+        // Update status bar based on user preference
+        let interval = preferences.double(forKey: updateIntervalKey)
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
+            self.updateStatusBar()
+        }
+    }
+    
+    private func updateStatusBar() {
+        let download = speedMonitor.currentDownloadSpeed
+        let upload = speedMonitor.currentUploadSpeed
+        
+        let downloadString = formatSpeed(download)
+        let uploadString = formatSpeed(upload)
+        
+        let showUpload = preferences.bool(forKey: showUploadKey)
+        let compactMode = preferences.bool(forKey: compactModeKey)
+        
+        // Update status bar title based on preferences
+        if compactMode {
+            if showUpload {
+                statusItem.button?.title = "↓\(downloadString) ↑\(uploadString)"
+            } else {
+                statusItem.button?.title = "↓\(downloadString)"
+            }
+        } else {
+            if showUpload {
+                statusItem.button?.title = "⬇ \(downloadString) ⬆ \(uploadString)"
+            } else {
+                statusItem.button?.title = "⬇ \(downloadString)"
+            }
+        }
+        
+        // Update menu items
+        if let menu = statusItem.menu {
+            if let speedMenuItem = menu.item(withTag: 100) {
+                speedMenuItem.title = "Download: \(downloadString) | Upload: \(uploadString)"
+            }
+            
+            if let peakSpeedMenuItem = menu.item(withTag: 101) {
+                let peakDown = formatSpeed(speedMonitor.peakDownloadSpeed)
+                let peakUp = formatSpeed(speedMonitor.peakUploadSpeed)
+                peakSpeedMenuItem.title = "Peak: ↓\(peakDown) ↑\(peakUp)"
+            }
+            
+            if let sessionStatsMenuItem = menu.item(withTag: 102) {
+                let totalDown = formatBytes(speedMonitor.totalDownloaded)
+                let totalUp = formatBytes(speedMonitor.totalUploaded)
+                sessionStatsMenuItem.title = "Session: ↓\(totalDown) ↑\(totalUp)"
+            }
+        }
+    }
+    
+    private func formatSpeed(_ bytesPerSecond: Double) -> String {
+        if bytesPerSecond < 1024 {
+            return String(format: "%.0f B/s", bytesPerSecond)
+        } else if bytesPerSecond < 1024 * 1024 {
+            return String(format: "%.1f KB/s", bytesPerSecond / 1024)
+        } else if bytesPerSecond < 1024 * 1024 * 1024 {
+            return String(format: "%.1f MB/s", bytesPerSecond / (1024 * 1024))
+        } else {
+            return String(format: "%.2f GB/s", bytesPerSecond / (1024 * 1024 * 1024))
+        }
+    }
+    
+    private func formatBytes(_ bytes: UInt64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+        formatter.countStyle = .binary
+        return formatter.string(fromByteCount: Int64(bytes))
+    }
+    
+    // MARK: - Action Methods
+    
+    @objc private func changeUpdateInterval(_ sender: NSMenuItem) {
+        let newInterval = Double(sender.tag)
+        preferences.set(newInterval, forKey: updateIntervalKey)
+        
+        // Update menu states
+        if let menu = statusItem.menu,
+           let preferencesMenuItem = menu.items.first(where: { $0.title == "Preferences" }),
+           let preferencesSubmenu = preferencesMenuItem.submenu,
+           let updateIntervalMenuItem = preferencesSubmenu.items.first(where: { $0.title == "Update Interval" }),
+           let updateIntervalSubmenu = updateIntervalMenuItem.submenu {
+            
+            for item in updateIntervalSubmenu.items {
+                item.state = (Double(item.tag) == newInterval) ? .on : .off
+            }
+        }
+        
+        // Restart timer with new interval
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: newInterval, repeats: true) { _ in
+            self.updateStatusBar()
+        }
+    }
+    
+    @objc private func toggleShowUpload() {
+        let currentValue = preferences.bool(forKey: showUploadKey)
+        preferences.set(!currentValue, forKey: showUploadKey)
+        
+        // Update menu state
+        if let menu = statusItem.menu,
+           let preferencesMenuItem = menu.items.first(where: { $0.title == "Preferences" }),
+           let preferencesSubmenu = preferencesMenuItem.submenu,
+           let showUploadMenuItem = preferencesSubmenu.items.first(where: { $0.title == "Show Upload Speed" }) {
+            showUploadMenuItem.state = !currentValue ? .on : .off
+        }
+        
+        updateStatusBar()
+    }
+    
+    @objc private func toggleCompactMode() {
+        let currentValue = preferences.bool(forKey: compactModeKey)
+        preferences.set(!currentValue, forKey: compactModeKey)
+        
+        // Update menu state
+        if let menu = statusItem.menu,
+           let preferencesMenuItem = menu.items.first(where: { $0.title == "Preferences" }),
+           let preferencesSubmenu = preferencesMenuItem.submenu,
+           let compactModeMenuItem = preferencesSubmenu.items.first(where: { $0.title == "Compact Mode" }) {
+            compactModeMenuItem.state = !currentValue ? .on : .off
+        }
+        
+        updateStatusBar()
+    }
+    
+    @objc private func resetStats() {
+        speedMonitor.resetStatistics()
+        updateStatusBar()
+    }
+    
+    @objc private func showAbout() {
+        let alert = NSAlert()
+        alert.messageText = "NetSpeedMonitor v1.0"
+        alert.informativeText = """
+        A lightweight network speed monitor for macOS.
+        
+        Features:
+        • Real-time network speed monitoring
+        • Customizable update intervals
+        • Session statistics tracking
+        • Peak speed tracking
+        • Compact and normal display modes
+        
+        Created with ❤️ by Kamal Ayman
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+    
+    @objc private func quitAction() {
+        NSApplication.shared.terminate(nil)
+    }
+    
+    @objc private func showWindow() {
+        let alert = NSAlert()
+        alert.messageText = "NetSpeedMonitor Debug"
+        alert.informativeText = "The app is running in the menu bar. Look for the '🌐 NetSpeed' icon in the top-right corner of your screen."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+    
+    private func showWelcomeMessage() {
+        let alert = NSAlert()
+        alert.messageText = "🎉 NetSpeedMonitor is Running!"
+        alert.informativeText = """
+        NetSpeedMonitor is now active in your menu bar.
+        
+        Look for the "🌐 NetSpeed" icon in the top-right corner of your screen (near WiFi, battery, etc.)
+        
+        Click the icon to:
+        • View current network speeds
+        • Access preferences and settings
+        • View session statistics
+        
+        The icon will show real-time download/upload speeds once monitoring begins.
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Got it!")
+        alert.runModal()
+    }
+    
+    // MARK: - SpeedMonitorDelegate
+    func speedMonitor(_ monitor: SpeedMonitor, didUpdateDownloadSpeed download: Double, uploadSpeed upload: Double) {
+        // Speed updates are handled by the timer for consistency
+    }
+    
+    func speedMonitor(_ monitor: SpeedMonitor, didEncounterError error: Error) {
+        DispatchQueue.main.async {
+            self.statusItem.button?.title = "❌ Error"
+            
+            let alert = NSAlert()
+            alert.messageText = "Network Monitoring Error"
+            alert.informativeText = "Failed to monitor network speed: \(error.localizedDescription)"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+}
+
+// MARK: - Speed Monitor Class
+class SpeedMonitor {
+    weak var delegate: SpeedMonitorDelegate?
+    
+    private var pathMonitor: NWPathMonitor?
+    private var queue = DispatchQueue(label: "SpeedMonitor", qos: .utility)
+    private var lastTimestamp: Date = Date()
+    private var lastBytesReceived: UInt64 = 0
+    private var lastBytesSent: UInt64 = 0
+    private var updateTimer: Timer?
+    
+    // Current speeds
+    var currentDownloadSpeed: Double = 0.0
+    var currentUploadSpeed: Double = 0.0
+    
+    // Peak speeds
+    var peakDownloadSpeed: Double = 0.0
+    var peakUploadSpeed: Double = 0.0
+    
+    // Session totals
+    var totalDownloaded: UInt64 = 0
+    var totalUploaded: UInt64 = 0
+    private var sessionStartTime: Date = Date()
+    
+    func startMonitoring() {
+        sessionStartTime = Date()
+        resetStatistics()
+        
+        pathMonitor = NWPathMonitor()
+        
+        pathMonitor?.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async {
+                if path.status != .satisfied {
+                    self?.delegate?.speedMonitor(self!, didEncounterError: NetworkError.connectionUnavailable)
+                }
+            }
+        }
+        
+        pathMonitor?.start(queue: queue)
+        
+        // Start periodic updates
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.updateNetworkStats()
+        }
+    }
+    
+    func stopMonitoring() {
+        updateTimer?.invalidate()
+        updateTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+    
+    func resetStatistics() {
+        peakDownloadSpeed = 0.0
+        peakUploadSpeed = 0.0
+        totalDownloaded = 0
+        totalUploaded = 0
+        sessionStartTime = Date()
+    }
+    
+    private enum NetworkError: LocalizedError {
+        case connectionUnavailable
+        case dataRetrievalFailed
+        
+        var errorDescription: String? {
+            switch self {
+            case .connectionUnavailable:
+                return "Network connection is not available"
+            case .dataRetrievalFailed:
+                return "Failed to retrieve network statistics"
+            }
+        }
+    }
+    
+    private func updateNetworkStats() {
+        do {
+            let stats = try getNetworkStats()
+            let currentTime = Date()
+            
+            if lastTimestamp != Date(timeIntervalSince1970: 0) {
+                let timeDiff = currentTime.timeIntervalSince(lastTimestamp)
+                
+                if timeDiff > 0 {
+                    let bytesReceivedDiff = stats.bytesReceived > lastBytesReceived
+                        ? stats.bytesReceived - lastBytesReceived : 0
+                    let bytesSentDiff = stats.bytesSent > lastBytesSent
+                        ? stats.bytesSent - lastBytesSent : 0
+                    
+                    currentDownloadSpeed = Double(bytesReceivedDiff) / timeDiff
+                    currentUploadSpeed = Double(bytesSentDiff) / timeDiff
+                    
+                    // Update peak speeds
+                    peakDownloadSpeed = max(peakDownloadSpeed, currentDownloadSpeed)
+                    peakUploadSpeed = max(peakUploadSpeed, currentUploadSpeed)
+                    
+                    // Update session totals
+                    totalDownloaded += bytesReceivedDiff
+                    totalUploaded += bytesSentDiff
+                    
+                    DispatchQueue.main.async {
+                        self.delegate?.speedMonitor(self, didUpdateDownloadSpeed: self.currentDownloadSpeed, uploadSpeed: self.currentUploadSpeed)
+                    }
+                }
+            }
+            
+            lastTimestamp = currentTime
+            lastBytesReceived = stats.bytesReceived
+            lastBytesSent = stats.bytesSent
+        } catch {
+            DispatchQueue.main.async {
+                self.delegate?.speedMonitor(self, didEncounterError: error)
+            }
+        }
+    }
+    
+    private func getNetworkStats() throws -> (bytesReceived: UInt64, bytesSent: UInt64) {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        var bytesReceived: UInt64 = 0
+        var bytesSent: UInt64 = 0
+        
+        guard getifaddrs(&ifaddr) == 0 else {
+            throw NetworkError.dataRetrievalFailed
+        }
+        
+        defer {
+            freeifaddrs(ifaddr)
+        }
+        
+        var ptr = ifaddr
+        while ptr != nil {
+            defer { ptr = ptr?.pointee.ifa_next }
+            
+            guard let interface = ptr?.pointee else { continue }
+            let addrFamily = interface.ifa_addr.pointee.sa_family
+            
+            if addrFamily == UInt8(AF_LINK) {
+                let name = String(cString: interface.ifa_name)
+                
+                // Focus on active network interfaces (excluding loopback)
+                if name.hasPrefix("en") || name.hasPrefix("wl") || name.hasPrefix("Wi-Fi") || name.hasPrefix("awdl") {
+                    if let data = interface.ifa_data?.assumingMemoryBound(to: if_data.self) {
+                        bytesReceived += UInt64(data.pointee.ifi_ibytes)
+                        bytesSent += UInt64(data.pointee.ifi_obytes)
+                    }
+                }
+            }
+        }
+        
+        return (bytesReceived, bytesSent)
+    }
+}
+
+// MARK: - if_data structure for network statistics
+struct if_data {
+    var ifi_type: UInt8
+    var ifi_typelen: UInt8
+    var ifi_physical: UInt8
+    var ifi_addrlen: UInt8
+    var ifi_hdrlen: UInt8
+    var ifi_recvquota: UInt8
+    var ifi_xmitquota: UInt8
+    var ifi_unused1: UInt8
+    var ifi_mtu: UInt32
+    var ifi_metric: UInt32
+    var ifi_baudrate: UInt32
+    var ifi_ipackets: UInt32
+    var ifi_ierrors: UInt32
+    var ifi_opackets: UInt32
+    var ifi_oerrors: UInt32
+    var ifi_collisions: UInt32
+    var ifi_ibytes: UInt32
+    var ifi_obytes: UInt32
+    var ifi_imcasts: UInt32
+    var ifi_omcasts: UInt32
+    var ifi_iqdrops: UInt32
+    var ifi_noproto: UInt32
+    var ifi_recvtiming: UInt32
+    var ifi_xmittiming: UInt32
+    var ifi_lastchange: timeval
+    var ifi_unused2: UInt32
+    var ifi_hwassist: UInt32
+    var ifi_reserved1: UInt32
+    var ifi_reserved2: UInt32
+}
+
